@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import logging
 
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bingops.core.exceptions import ConflictError, NotFoundError
 from bingops.core.security import hash_password
+from bingops.models.jobs import JobExecution
+from bingops.models.ticket import Ticket, TicketApproval, TicketAttachment, TicketComment
 from bingops.models.user import User
 from bingops.repositories.role_repo import RoleRepo
 from bingops.repositories.user_repo import UserRepo
@@ -78,15 +82,60 @@ async def update_user(session: AsyncSession, user_id: int, payload: UserUpdate) 
     return user
 
 
+async def _find_user_references(session: AsyncSession, user_id: int) -> list[str]:
+    """返回引用该用户的业务表（存在任一记录即不可物理删除）。"""
+    checks = [
+        ("工单（创建人）", select(Ticket.id).where(Ticket.creator_id == user_id).limit(1)),
+        ("工单（处理人）", select(Ticket.id).where(Ticket.assignee_id == user_id).limit(1)),
+        ("工单评论", select(TicketComment.id).where(TicketComment.user_id == user_id).limit(1)),
+        (
+            "工单审批",
+            select(TicketApproval.id).where(TicketApproval.approver_id == user_id).limit(1),
+        ),
+        (
+            "工单附件",
+            select(TicketAttachment.id).where(TicketAttachment.uploaded_by == user_id).limit(1),
+        ),
+        ("任务执行", select(JobExecution.id).where(JobExecution.triggered_by == user_id).limit(1)),
+    ]
+    references: list[str] = []
+    for label, stmt in checks:
+        if (await session.execute(stmt)).scalar_one_or_none() is not None:
+            references.append(label)
+    return references
+
+
 async def delete_user(session: AsyncSession, user_id: int) -> None:
-    """删除用户。"""
+    """删除用户；存在业务记录引用时拒绝（409），应改为禁用。
+
+    工单/审批/评论/附件/任务执行均以 NOT NULL 外键引用 users，
+    物理删除会破坏审计链且被数据库拒绝；有历史记录的用户应设置 is_active=false。
+    """
     repo = UserRepo(session)
     user = await repo.get_by_id(user_id)
     if user is None:
         raise NotFoundError("User", user_id)
 
-    await repo.delete(user_id)
-    await session.commit()
+    references = await _find_user_references(session, user_id)
+    if references:
+        raise ConflictError(
+            "User",
+            f"user is referenced by {', '.join(references)}; "
+            "disable the account (is_active=false) instead of deleting",
+        )
+
+    try:
+        await repo.delete(user_id)
+        await session.commit()
+    except IntegrityError:
+        # 兜底：新增表若未纳入引用检查，转 409 而非 500
+        await session.rollback()
+        raise ConflictError(
+            "User",
+            "user is referenced by business records; "
+            "disable the account (is_active=false) instead of deleting",
+        )
+
     logger.info("User deleted", extra={"user_id": user_id})
 
 
