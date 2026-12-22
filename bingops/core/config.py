@@ -106,6 +106,13 @@ class Settings(BaseSettings):
     change_ci_callback_token: str = ""
     # AI 分析回写 Token（X-Agent-Token）；空 = 拒绝全部回写（fail-closed）
     change_agent_token: str = ""
+    # 确认后是否仍要求 CI 四阶段验证（当前 Jenkins 无法产出四阶段回调，默认 false：
+    # 确认后直接进入 pending_gate/门禁；后续 pipeline 补齐验证后再开启）
+    change_verification_enabled: bool = False
+    # 外部 Git Diff 服务（POST {url} {repo_url, base_ref, head_ref} → {files:[...]}）；
+    # 空 = 仅使用 CI 通过 /ci/changes/{id}/files 上报的文件明细
+    change_git_diff_service_url: str = ""
+    change_git_diff_service_token: str = ""
     # 飞书通知总闸（默认 false，fail-safe）与前端变更详情页基址
     change_notify_enabled: bool = False
     change_notify_web_base_url: str = ""

@@ -61,6 +61,7 @@ v39 已按“工单类型插件”形态落地 SQL 变更 P1-a / P1-b：
 | 前置预检记录与结果解析 | sql_change 模块 | 独立只读 job execution；结果 JSON 留痕 |
 | 执行前/后 SQL 哈希锚定、执行关联 | sql_change 模块 + jobs | 通过关联表挂接 `job_executions` |
 | 回滚方案/回滚产物（OSS Artifact） | sql_change 模块 | 桶复用 OSS 附件桶 + `sql-change/` 前缀 |
+| SQL 回滚执行通道 | sql_change 模块（独立于 CI/CD） | SQL 回滚不走应用版本发布的 CI/CD 流水线（Jenkins/helm/TAG），按本模块“新建回滚单 + 审批 + 下发/人工执行”处理，与 change 模块的 TAG 回滚互不耦合 |
 | SQL 执行（runner 入口脚本、binlog 反解） | jobs / runner | 本模块编排调用，不重造执行器 |
 | 封禁窗口门控 | 变更管理模块（`change_freezes`） | `job_service.create_execution` 统一校验，本模块无需重复实现 |
 | 目标并发锁、参数/密钥校验、Kafka 下发 | jobs 子系统 | 复用 `job_service` |
@@ -132,7 +133,7 @@ bingops/
 ```
 
 - 新配置统一加在 `core/config.py` 的 `Settings`（前缀 `BINGOPS_`），环境变量同步补充到 `.env.example`；
-- 迁移文件：`sql/migrations/v42_sql_change_module.sql`（当前最新为 v40；v41 为已先行实施的变更管理模块，见 `docs/change-management-design.md`），并同步 `sql/schema.sql` 与 `scripts/init_data.py` 权限种子；
+- 迁移文件：`sql/migrations/v43_sql_change_module.sql`（v41 为变更管理模块、v42 为变更接单增强，见 `docs/change-management-design.md`），并同步 `sql/schema.sql` 与 `scripts/init_data.py` 权限种子；
 - `services/sql_change_service.py` 在迁移窗口内保留为兼容薄封装（旧工单路径仍 import），S1 起新代码只依赖 `services/sql_change/`；旧路径停用后删除兼容文件。
 
 ---
@@ -858,7 +859,7 @@ const blob = await res.blob();
 ### 12.1 工单模块（ticket）迁移方案
 
 - **停止新单**：S1 起 `create_ticket` 遇到 `catalog_item.requires_sql=true` 或请求携带 `change_sql` 等 SQL 字段 → 422 引导前往「SQL 变更」模块；旧 `ticket_catalog` SQL 事项（数据库DDL/DML变更、数据订正）标记停用/隐藏，前端旧入口改为跳转引导；
-- **存量回填**（幂等脚本 `scripts/migrate_legacy_sql_tickets.py`，按 `legacy_ticket_id` 去重，S1 窗口前执行；v42 仅建表与权限种子）：
+- **存量回填**（幂等脚本 `scripts/migrate_legacy_sql_tickets.py`，按 `legacy_ticket_id` 去重，S1 窗口前执行；v43 仅建表与权限种子）：
 
 | 旧工单字段/状态 | 新 SQL 变更字段/状态 |
 |---|---|
@@ -876,7 +877,7 @@ const blob = await res.blob();
 - **活跃旧单**（`pending_approval` / `open` / `in_progress` 且尚未执行完）：**不自动迁移切状态**；迁移窗口内旧路径保持可读、可审批、可下发（继续走 `dispatch_ticket_job` 的旧 SQL 校验），由运维/创建人在窗口内推进至终态；已结束的旧单可随时跑回填脚本归档；窗口关闭前如仍有遗留，按管理脚本标记归档（不静默丢弃，写 `legacy_ticket_id` 与说明事件）；
 - **迁移窗口（双读单写）**：新 SQL 变更只写 `sql_change_*`；SQL 变更列表可增加“旧 SQL 工单（只读）”视图/提示（可选，查询 `tickets` 中带 `change_sql` 的旧单）；同一 SQL 变更禁止双审批（旧单走旧审批，新单走新审批，互不复用）；
 - **旧列清理（S4）**：窗口结束且活跃旧单清零后，迁移版本删除 `tickets` 六列与 `ticket_catalog.requires_sql/sql_scope`（先备份/确认无代码引用）：`services/sql_change_service.py`（迁入模块后删除）、`services/ticket_service.py` 中的 SQL 分支、`schemas/ticket.py` / `api/v1/tickets.py` 的 SQL 响应字段、前端旧 SQL 表单；旧工单历史仅保留标题/描述/审批记录；
-- **部署顺序**：先执行 v42 迁移、后发新镜像（新增表权限；旧 v39 列保持不动）。
+- **部署顺序**：先执行 v43 迁移、后发新镜像（新增表权限；旧 v39 列保持不动）。
 
 ### 12.2 变更管理模块（change）
 
@@ -910,7 +911,7 @@ const blob = await res.blob();
 
 ### 12.6 迁移版本与文档引用
 
-- 迁移编号：**v41 = 变更管理模块（先行实施）**；**v42 = SQL 变更模块（本模块）**；后续 v43 清理旧工单 SQL 列；
+- 迁移编号：**v41 = 变更管理模块**；**v42 = 变更接单增强（轻量提交/CMDB 版本）**；**v43 = SQL 变更模块（本模块）**；后续 v44 清理旧工单 SQL 列；
 - S1 实施时同步更新代码中旧文档锚点注释（如 `services/sql_change_service.py` docstring “docs/ticket-system.md §18.4” → 本文档 §6.1），并将旧 §18 链接替换为本文档。
 
 ---
@@ -951,7 +952,7 @@ sql_change_notify_approvers             # 待审批是否主动私聊审批人�
 - 执行：同一变更同一时刻仅允许一个活跃关联 execution（预检或主执行）；`sql_change_executions` 以 `UNIQUE(change_id, execution_id)` 防重复挂接；
 - 结果解析：`result_parsed_at` 非空即 no-op；分段拼接校验 `seq/total/hash`，缺片或 hash 不符时不写半成品；
 - 对账任务 `tasks/sql_change/reconciler.py`：幂等、任意时刻可重入，补跑遗漏终态回调；
-- 迁移脚本 `v42_sql_change_module.sql`：单事务 + `IF NOT EXISTS` + 幂等权限种子 `ON CONFLICT DO NOTHING`。
+- 迁移脚本 `v43_sql_change_module.sql`：单事务 + `IF NOT EXISTS` + 幂等权限种子 `ON CONFLICT DO NOTHING`。
 
 ### 14.2 安全与审计
 
@@ -987,7 +988,7 @@ sql_change_notify_approvers             # 待审批是否主动私聊审批人�
 5. **预检与门禁单测**：`require_precheck` 开关；硬失败时 direct/ptosc/ghost 拒绝、manual 放行；大表判定拒绝 direct；同时仅一个预检运行；预检结果解析写入 request 摘要与 prechecks 历史。
 6. **下发单测**：hash 重贴不一致 422；缺 SQL 422；目标缺失/目标不属于 DB 模型 422；凭据条目不存在/类型非 db_password/停用 422；PolarDB 拒绝 ptosc/ghost；PolarDB 自动拒绝 direct 以外的在线工具；策略枚举非法 422；活跃 execution 409；封禁窗口命中 409（经 job_service）；runbook 未启用/参数非法透传；`secrets` 只含凭据引用（无明文）。
 7. **结果解析单测**：单行 ≤64KB、分段 64KB~2MB 拼接+hash 校验、缺片/hash 不符不写半成品并降级 manual、>2MB 转 manual、`result_parsed_at` 幂等、预检与主执行分流、回滚单联动原单 rolled_back、artifact 只由控制面写 OSS。
-8. **迁移测试**：v42 幂等单事务；旧 SQL 工单回填映射（终态/取消/拒绝状态映射、hash 重算、`legacy_ticket_id` 唯一、重复执行不重复插入）；S1 后旧工单新建 SQL 被 422 引导；schema.sql 与 init_data.py 权限种子同步。
+8. **迁移测试**：v43 幂等单事务；旧 SQL 工单回填映射（终态/取消/拒绝状态映射、hash 重算、`legacy_ticket_id` 唯一、重复执行不重复插入）；S1 后旧工单新建 SQL 被 422 引导；schema.sql 与 init_data.py 权限种子同步。
 9. **API/集成测试**：PostgreSQL 事务回滚测试、统一响应信封、权限拒绝、detail 聚合结构、stats 口径、artifact 下载二进制流与 503、导出/下载鉴权。
 10. **并发/可靠性测试**：并发审批、并发下发、重复 job-events 重放、对账任务重入；CI 执行 `pytest`、`ruff`、`mypy`；迁移在空库（`schema.sql`）与存量库（增量）各验证一次。
 
@@ -998,10 +999,10 @@ sql_change_notify_approvers             # 待审批是否主动私聊审批人�
 | 阶段 | 交付内容 | 说明 |
 |---|---|---|
 | **S0（已落地，旧形态）** | v39 工单插件 P1-a / P1-b：tickets 6 列、catalog 标记、sqlglot 校验器、dispatch hash 比对与 PolarDB 策略校验 | 保留为迁移窗口旧路径；S1 起停止新单 |
-| **S1（v42 模块 MVP）** | 迁移 v42（建表 + 权限种子）+ `models/schemas/repositories/sql_change` + `validation/grading/state`（纯逻辑）+ request/approval/list/detail/validate/cancel/stats API + 飞书通知骨架；旧工单新建 SQL 阻断 + 回填脚本 + 前端列表/新建/详情/审批；单测 | 控制面不依赖 runner 即可上线：提单/审批/查询/统计可用 |
+| **S1（v43 模块 MVP）** | 迁移 v43（建表 + 权限种子）+ `models/schemas/repositories/sql_change` + `validation/grading/state`（纯逻辑）+ request/approval/list/detail/validate/cancel/stats API + 飞书通知骨架；旧工单新建 SQL 阻断 + 回填脚本 + 前端列表/新建/详情/审批；单测 | 控制面不依赖 runner 即可上线：提单/审批/查询/统计可用 |
 | **S2（预检与下发控制面）** | `sql_change_targets` + precheck API（创建只读 job）+ `dispatch`（job_service 下发 + secrets 透传 + hash 复核 + 策略/引擎校验）+ `manual-result` + `result_parser` 挂接 `event_consumer` + `artifact_service` + 回滚单流程 + reconciler + 前端下发/回滚/产物下载 | 依赖 job 系统已有能力；预检/执行真实链路待 S3 runner |
 | **S3（runner P1-c）** | `sql-exec` 单入口脚本（内部 precheck/记录位点/执行/反解四阶段）+ `sql-precheck` 只读脚本 + 机器可读结果行与分段约定 + runner 镜像依赖 + 控制面拼接回写 OSS + runner 仓契约章节 | 依赖 §9.4 前提 1~5；先做只读预检 job 实测网络与 REPLICATION 权限的最小路径 |
-| **S4（增强与收尾）** | runner 网关 TCP 隧道（§9.2）、pt-osc/gh-ost 工具载体落地、PolarDB binlog 兼容实测、PostgreSQL P2、日志 90 天 purge 清理任务、自监控指标、可选 MCP 只读工具、旧工单 SQL 列清理（v43）与兼容代码移除 | 旧工单迁移窗口关闭后执行清理 |
+| **S4（增强与收尾）** | runner 网关 TCP 隧道（§9.2）、pt-osc/gh-ost 工具载体落地、PolarDB binlog 兼容实测、PostgreSQL P2、日志 90 天 purge 清理任务、自监控指标、可选 MCP 只读工具、旧工单 SQL 列清理（v44）与兼容代码移除 | 旧工单迁移窗口关闭后执行清理 |
 
 ---
 

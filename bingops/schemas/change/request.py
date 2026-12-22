@@ -44,15 +44,17 @@ class ChangeFileIn(BaseModel):
 
 
 class ChangeCreate(BaseModel):
-    """创建变更单请求。"""
+    """创建变更单请求（轻量提交：应用/新旧版本为主，其余可后补）。"""
 
-    title: str = Field(min_length=1, max_length=256)
+    title: str | None = Field(default=None, max_length=256)
     description: str | None = None
     source: Literal["api", "ci"] = "api"
     declared_type: Literal["standard", "normal", "emergency"] = "normal"
     fix_kind: Literal["bugfix", "feature", "other"] = "other"
     emergency_justification: str | None = None
     rollback_cmd: str | None = None
+    primary_business_app_id: int | None = None
+    previous_code_ref: str = Field(default="", max_length=128)
     code_ref: str = Field(default="", max_length=128)
     external_url: str = Field(default="", max_length=512)
     repo_url: str | None = Field(default=None, max_length=512)
@@ -227,6 +229,8 @@ class ChangeResponse(BaseModel):
     risk_level: str
     creator_id: int
     rollback_cmd: str | None = None
+    primary_business_app_id: int | None = None
+    previous_code_ref: str = ""
     code_ref: str
     external_url: str
     repo_url: str | None = None
@@ -270,6 +274,8 @@ def change_to_response(change: ChangeRequest) -> dict:
         risk_level=change.risk_level,
         creator_id=change.creator_id,
         rollback_cmd=change.rollback_cmd,
+        primary_business_app_id=change.primary_business_app_id,
+        previous_code_ref=change.previous_code_ref,
         code_ref=change.code_ref,
         external_url=change.external_url,
         repo_url=change.repo_url,

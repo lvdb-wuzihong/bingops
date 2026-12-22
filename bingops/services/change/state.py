@@ -6,6 +6,8 @@ from bingops.core.exceptions import ValidationError
 
 VALID_STATUSES = (
     "created",
+    "collecting",
+    "pending_confirmation",
     "verifying",
     "verification_failed",
     "pending_gate",
@@ -24,7 +26,9 @@ VALID_STATUSES = (
 )
 
 TRANSITIONS: dict[str, frozenset[str]] = {
-    "created": frozenset({"verifying", "cancelled"}),
+    "created": frozenset({"collecting", "verifying", "cancelled"}),
+    "collecting": frozenset({"pending_confirmation", "cancelled"}),
+    "pending_confirmation": frozenset({"verifying", "pending_gate", "cancelled"}),
     "verifying": frozenset({"pending_gate", "verification_failed", "cancelled"}),
     "verification_failed": frozenset(),
     "pending_gate": frozenset({"pending_approval", "approved", "frozen", "rejected", "cancelled"}),

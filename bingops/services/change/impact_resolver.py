@@ -186,6 +186,65 @@ async def resolve_and_store(
                 )
                 touched.append(target)
 
+    # 规则：CMDB 应用 dependencies 声明 → 一跳依赖应用（suggested，人工确认，不递归）
+    confirmed_rows = await session.execute(
+        select(ChangeImpactTarget.target_id).where(
+            ChangeImpactTarget.change_id == change.id,
+            ChangeImpactTarget.target_type == "business_app",
+            ChangeImpactTarget.status == "confirmed",
+        )
+    )
+    confirmed_app_ids = sorted({row[0] for row in confirmed_rows.all()})
+    if confirmed_app_ids:
+        app_rows = await session.execute(
+            select(CmdbBusinessApp).where(CmdbBusinessApp.id.in_(confirmed_app_ids))
+        )
+        source_apps = list(app_rows.scalars().all())
+        dep_codes = {
+            str(dep.get("app_code") or dep.get("code"))
+            for app in source_apps
+            for dep in (app.dependencies or [])
+            if isinstance(dep, dict)
+            and dep.get("type") in ("internal", "app", None)
+            and (dep.get("app_code") or dep.get("code"))
+            and str(dep.get("app_code") or dep.get("code")) != app.app_code
+        }
+        if dep_codes:
+            dep_rows = await session.execute(
+                select(CmdbBusinessApp).where(
+                    CmdbBusinessApp.app_code.in_(sorted(dep_codes))
+                )
+            )
+            dep_by_code = {app.app_code: app for app in dep_rows.scalars().all()}
+            seen_dep_ids = set(confirmed_app_ids)
+            for app in source_apps:
+                for dep in app.dependencies or []:
+                    if not isinstance(dep, dict):
+                        continue
+                    if dep.get("type") not in ("internal", "app", None):
+                        continue
+                    code = dep.get("app_code") or dep.get("code")
+                    target_app = dep_by_code.get(str(code)) if code else None
+                    if target_app is None or target_app.id in seen_dep_ids:
+                        continue
+                    seen_dep_ids.add(target_app.id)
+                    target = await _get_or_create_target(
+                        session,
+                        change_id=change.id,
+                        target_type="business_app",
+                        target_id=target_app.id,
+                        source="cmdb_topology",
+                        status="suggested",
+                        confidence="medium",
+                        evidence={
+                            "kind": "cmdb_dependency",
+                            "from_app_id": app.id,
+                            "from_app_code": app.app_code,
+                            "dependency": dep,
+                        },
+                    )
+                    touched.append(target)
+
     logger.info(
         "Impact targets resolved",
         extra={"change_id": change.id, "target_count": len(touched)},

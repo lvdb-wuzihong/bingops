@@ -11,11 +11,12 @@ from bingops.core.exceptions import AuthenticationError
 from bingops.core.response import success_response
 from bingops.schemas.change.request import execution_to_response
 from bingops.schemas.change.verification import (
+    CiDiffReportRequest,
     CiStageCallback,
     ExecutionEventReport,
     ExecutionRegisterRequest,
 )
-from bingops.services.change import execution_service, verification_service
+from bingops.services.change import diff_service, execution_service, verification_service
 
 router = APIRouter(prefix="/api/v1/ci", tags=["ci"])
 
@@ -28,6 +29,19 @@ def _verify_ci_token(x_ci_token: str | None) -> None:
         )
     if x_ci_token != settings.change_ci_callback_token:
         raise AuthenticationError("Invalid CI callback token")
+
+
+@router.post("/changes/{change_id}/files")
+async def report_change_files(
+    change_id: int,
+    payload: CiDiffReportRequest,
+    x_ci_token: str | None = Header(default=None, alias="X-CI-Token"),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict:
+    """CI（Jenkins）上报 git diff 文件明细，自动写入 change_files。"""
+    _verify_ci_token(x_ci_token)
+    data = await diff_service.store_reported_diff(session, change_id, payload)
+    return success_response(data=data, message="synced")
 
 
 @router.post("/changes/{change_id}/stages/{stage}")

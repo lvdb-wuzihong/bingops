@@ -1,6 +1,6 @@
 # 变更管理模块（Change Management）设计文档
 
-> 状态：Phase 1a–1c 控制面后端 + 外部 CI/CD 执行回调已实现（迁移 v41；当前 Jenkins 仅全量发布，灰度能力保留；前端与 Phase 3 待做） | 日期：2026-12-21 | 维护者：BingOps
+> 状态：Phase 1a–1c 控制面后端 + 外部 CI/CD 执行回调 + 轻量接单/AI 确认前中间态已实现（迁移 v41/v42；当前 Jenkins 仅全量发布，灰度能力保留；前端与 Phase 3 待做） | 日期：2026-12-22 | 维护者：BingOps
 >
 > 关联文档：`docs/ticket-system.md`、`docs/sql-change-design.md`、`docs/task-system-design.md`、`docs/ai-agent-mcp-design.md`、`docs/monitoring-design.md`、`docs/cmdb-design.md`
 >
@@ -38,11 +38,12 @@ BingOps 当前已有工单系统、审批、封禁窗口（`change_freezes`）�
 | 变更影响对象（权威解析） | change 模块 + CMDB | `impact_resolver` + CMDB 拓扑 |
 | 变更分析 AI Agent | 外部 Agent 编排层 + BingOps MCP | 平台不引入 LLM 依赖，结果只作建议 |
 | 冻结窗口（`change_freezes`） | change 模块（表不变） | 工单旧路由与 `job_service` 门控保留兼容 |
-| SQL 数据库变更（校验/审批/预检/执行/回滚产物） | sql_change 模块（独立同级模块） | 见 `docs/sql-change-design.md`；不并入 `change_requests` |
+| SQL 数据库变更（校验/审批/预检/执行/回滚产物） | sql_change 模块（独立同级模块） | 见 `docs/sql-change-design.md`；不并入 `change_requests`；SQL 回滚不走应用发布 CI/CD |
+| 配置变更（Nacos 配置文件，未来可能迁 KMS） | 配置中心（Nacos/KMS） | 不在 change 模块接管回滚；仅可记录为变更内容/影响，不要求填写回滚命令 |
 | 日常申请、故障上报、告警自动工单 | ticket 模块 | 通过关联表与变更协作 |
 | 用户、RBAC、飞书登录/通知 | 平台内核 | 复用 |
 | 业务应用、资源、拓扑、标签 | CMDB | 复用；不再新建 `services` 表 |
-| 发布执行（部署/灰度/回滚） | 外部 CI/CD 流水线（Jenkins/GitLab CI/GitHub Actions 等） | 变更模块只提供门禁预检与执行进度回调契约；不重造执行器，也不绑定 runner |
+| 应用版本发布执行（部署/灰度/回滚，按 TAG） | 外部 CI/CD 流水线（Jenkins/GitLab CI/GitHub Actions 等） | 变更模块只提供门禁预检与执行进度回调契约；不重造执行器，也不绑定 runner；应用版本回滚 = 重新发布旧 TAG 走同一流水线 |
 | 告警、P1 活跃事件 | alerts 模块 | 紧急变更判定与门禁暂停依据 |
 
 ---
@@ -85,6 +86,8 @@ bingops/
 │   ├── request_service.py
 │   ├── verification_service.py
 │   ├── execution_service.py # 外部 CI/CD 执行登记/阶段/终态回调
+│   ├── app_version_service.py # 从 CMDB k8s_workload 镜像 tag 读取应用当前版本
+│   ├── diff_service.py   # 文件差异同步（外部 Git Diff 服务）/ CI 文件上报
 │   ├── approval_service.py
 │   ├── quota_service.py
 │   ├── analysis_service.py
@@ -94,7 +97,7 @@ bingops/
 └── tasks/change/         # 配额放行等定时任务
 ```
 
-新配置统一加在 `core/config.py` 的 `Settings`（前缀 `BINGOPS_`），环境变量同步补充到 `.env.example`；迁移文件为 `sql/migrations/v41_change_module.sql`（v41 已实现；v42 预留给 SQL 变更模块 `docs/sql-change-design.md`），并在 `sql/schema.sql` 与 `scripts/init_data.py` 同步权限种子。
+新配置统一加在 `core/config.py` 的 `Settings`（前缀 `BINGOPS_`），环境变量同步补充到 `.env.example`；迁移文件为 `sql/migrations/v41_change_module.sql`（已完成）与 `sql/migrations/v42_change_intake.sql`（轻量接单增强：主应用/旧版本字段，已完成），v43 预留给 SQL 变更模块 `docs/sql-change-design.md`，并在 `sql/schema.sql` 与 `scripts/init_data.py` 同步权限种子。
 
 ---
 
@@ -117,8 +120,10 @@ bingops/
 | emergency_justification | TEXT | 紧急变更说明 |
 | risk_level | VARCHAR(16) | `low` \| `medium` \| `high`，默认 `low` |
 | creator_id | BIGINT → users | 提交人/负责人 |
-| rollback_cmd | TEXT | 回滚方案/命令 |
-| code_ref | VARCHAR(128) | 版本标识（git tag/commit），默认空 |
+| rollback_cmd | TEXT | 回滚方案/命令（可空，兼容保留）。应用版本发布回滚通过重新发布旧 TAG 走同一 CI/CD 流水线，不要求填写；SQL 回滚由 `sql_change` 模块单独处理，配置变更由 Nacos/KMS 管理 |
+| primary_business_app_id | BIGINT | 主应用 ID（轻量提交起点；可空，服务层校验存在性） |
+| code_ref | VARCHAR(128) | 目标版本（新 TAG，git tag/commit），默认空 |
+| previous_code_ref | VARCHAR(128) | 基线版本（旧 TAG）；轻量提交时从 CMDB `k8s_workload.fields.images` 自动带出，可手工覆盖/为空 |
 | external_url | VARCHAR(512) | CI pipeline / MR 链接，默认空 |
 | gray_scale | JSONB | 当前灰度阶梯（int 数组），默认 `[]` |
 | observe_secs | INT | 每步观察时长（秒），默认 0 |
@@ -328,8 +333,10 @@ change_ticket_links
 
 | 阶段 | 状态 | 说明 |
 |---|---|---|
-| Phase 1 | `created` | 已创建，初始化验证阶段 |
-| Phase 1 | `verifying` | 等待/进行 CI 验证回调 |
+| Phase 1 | `created` | 已创建，初始化验证阶段（存量兼容） |
+| 接单流程 | `collecting` | 已提交基础信息，采集文件变更/CMDB 依赖/AI 分析中 |
+| 接单流程 | `pending_confirmation` | 待申请人确认文件变更与影响范围（可继续同步 diff / 等 AI 回写） |
+| Phase 1 | `verifying` | 等待/进行 CI 验证回调（`BINGOPS_CHANGE_VERIFICATION_ENABLED=true` 时） |
 | Phase 1 | `verification_failed` | 验证失败（终态） |
 | Phase 1 | `pending_gate` | 验证通过，等待门禁裁决 |
 | Phase 1 | `pending_approval` | 待人工审批（高风险/解冻特批/插队） |
@@ -349,8 +356,10 @@ change_ticket_links
 
 | 当前状态 | 允许迁移到 | 触发 |
 |---|---|---|
-| created | verifying、cancelled | 建单后初始化阶段自动进入 verifying；提交人/管理取消 |
-| verifying | pending_gate、verification_failed、cancelled | 必需阶段全部 passed/skipped → pending_gate；任一必需阶段 failed → verification_failed；取消 |
+| created | collecting、verifying、cancelled | 轻量建单进入 collecting；存量/开关路径可进 verifying；取消 |
+| collecting | pending_confirmation、cancelled | 确定性采集（版本/影响对象/依赖建议）完成后进入待确认；取消 |
+| pending_confirmation | verifying、pending_gate、cancelled | `POST /changes/{id}/confirm`：重新分级；验证开关开→verifying，关→pending_gate 并立即门禁裁决；取消 |
+| verifying | pending_gate、verification_failed、cancelled | 必需阶段全部 passed → pending_gate；任一必需阶段 failed → verification_failed；取消 |
 | verification_failed | （终态） | — |
 | pending_gate | pending_approval、approved、frozen、rejected、cancelled | 门禁裁决结果 |
 | pending_approval | approved、rejected、frozen、queued、cancelled | high_risk 通过→approved/拒绝→rejected；unfreeze 通过→approved/拒绝→frozen；priority_jump 通过→approved/拒绝→queued；取消 |
@@ -504,7 +513,7 @@ change_ticket_links
 1. 显式传入的业务应用/资源 → 直接确认（`source=ci/user`）；
 2. `repo_url` 按规范化规则匹配 `cmdb_business_apps.repo_url` → 业务应用（`source=rule`，evidence 记录 repo_url）；
 3. K8s/部署目标资源（若带 `app` 标签）→ 归属业务应用（`source=rule`）；
-4. CMDB 拓扑展开：沿 `belongs_to` / `relates_to` / 应用 `dependencies` 展开上下游与共享资源（默认 1~2 跳、按环境过滤），结果标 `source=cmdb_topology`、`status=suggested`（关键应用可配置为自动 confirmed，默认需确认）；
+4. CMDB 拓扑展开：沿 `belongs_to` / `relates_to` / 应用 `dependencies` 展开上下游与共享资源；当前已实现一跳 `dependencies` 内部应用声明展开（`source=cmdb_topology`、`status=suggested`、`confidence=medium`，evidence 记录 from_app_code/dependency），直接依赖引用的应用不会被递归展开；其余多跳/环境过滤待后续扩展；
 5. 未识别的文件路径/说明文本不猜测，交由人工选择或 AI 建议层。
 
 门禁/分级/预算只读取 `confirmed` 目标；若变更涉及的核心链路应用或高风险目标仅存在 `suggested`（特别是 AI 提出），前端标红提示并要求确认；审批人可见全部 suggested 目标与 evidence。
@@ -513,13 +522,14 @@ change_ticket_links
 
 延续 `docs/ai-agent-mcp-design.md` 场景 5“上线变更风险预检”，平台不引入 LLM 依赖：
 
-- **数据读取**：外部 Agent 编排层通过 MCP 工具读取变更详情、`change_context`、CMDB 应用/拓扑、jobs 执行、git diff（git MCP）、告警水位（夜莺/Prometheus MCP）。平台新增只读 MCP 工具（如 `get_change_detail`、`list_change_impact_targets`），默认只读角色权限。
+- **数据读取**：外部 Agent 编排层通过 MCP 工具读取变更详情、变更文件、影响对象、CMDB 应用/拓扑与当前版本；平台已提供只读工具 `get_change_detail`、`list_change_files`、`list_change_impact_targets`、`get_app_current_version`（以及既有 `get_app_overview`、`get_app_topology`）；git diff 正文由外部 Git MCP / Agent 侧仓库访问能力读取。
 - **适用场景**：
   - 影响对象候选发现（模糊文件路径、PR 描述、配置 diff 语义），输出候选 `business_app/resource` + 置信度 + 证据；
   - 风险摘要、检查清单、回滚方案检查建议；
   - 事后关联：疑似导致 incident 的变更排序（Phase 3）。
 - **回写边界**：Agent 通过机器对机器接口 `POST /api/v1/integrations/agent/changes/{change_id}/analyses` 提交结构化分析结果（`X-Agent-Token` 头，对应新增 `BINGOPS_CHANGE_AGENT_TOKEN`，未配置时拒绝，fail-closed）：
   - 只写入 `change_analyses`，并把候选对象以 `source=ai_agent`、`status=suggested` 写入 `change_impact_targets`（已存在同目标不覆盖；不修改 `confirmed` 行）；
+  - 新增依赖建议通过 `new_dependencies: [{from_app, to_app, kind, evidence, confidence}]` 写入 `result.new_dependencies`，只作建议，**不自动写 CMDB**；
   - 同时写一条 `change_events`（`actor_type=system` 或约定 agent 标识，payload 记录 analysis_id）；
   - 不能修改状态、影响对象确认状态、审批、门禁或执行记录。
 - **约束与降级**：
@@ -544,7 +554,9 @@ change_ticket_links
 | Normal | 必需 | 必需 | 必需 | 必需 |
 | Emergency | 必需 | 必需 | 跳过（预发），无需回调 | 必需 |
 
-- 建单后自动初始化 `verification_stages`（必需阶段 `pending`，无需阶段 `skipped` 且 `required=false`），状态进入 `verifying`。
+- 建单后不再立即初始化阶段/进入 verifying：状态 `created → collecting → pending_confirmation`；由人工确认（`POST /changes/{id}/confirm`）后重新分级，
+  - `BINGOPS_CHANGE_VERIFICATION_ENABLED=true` 时初始化 `verification_stages`（必需阶段 `pending`，无需阶段 `skipped` 且 `required=false`）并进入 `verifying`；
+  - 默认 `false`（当前 Jenkins 无法产出四阶段回调）：确认后直接进入 `pending_gate` 并触发门禁裁决。
 - 所有必需阶段为 `passed`/`skipped`（skipped 仅限非必需）→ 自动进入 `pending_gate` 并触发门禁评估；
 - 任一必需阶段 `failed` → 状态 `verification_failed`（终态），不可再进入门禁。
 
@@ -603,7 +615,7 @@ change_ticket_links
   - 映射：`full` 模式 `running` → 变更 `executing`；`gray` 模式 `running` → `graying`、`observing` → `observing`；终态直接对应 `succeeded/failed/rolled_back/cancelled`；
   - 每次上报落 `change_execution_events` 并写 `change_events(execution_reported)`；状态迁移按 §5 矩阵强校验；
   - **终态不可改写**：`succeeded/failed/rolled_back/cancelled` 之后重复上报同终态幂等，不同终态 422；
-  - BingOps 不代外部执行回滚；回滚结果由 CI/CD 上报 `rolled_back`（或建关联 incident 工单）。
+  - BingOps 不代外部执行回滚；应用版本发布回滚由人工选择上一个稳定 TAG、通过同一 CI/CD 流水线重新发布（通常新建一张变更单走同样门禁），当前 Jenkins 无回滚步骤，正常不上报 `rolled_back`；SQL 变更回滚不走该 CI/CD 通道，由 `sql_change` 模块独立处理；配置变更（Nacos/KMS）亦不在本通道。
 - **SLO 检查与自动回滚（灰度能力保留）**：若未来部署架构支持灰度，可由执行器按门禁返回的 `gray_scale`/`observe_secs` 执行，并通过 `rollout_mode=gray` + `observing` 上报；SLO 检查回执/基线噪音源判定作为后备扩展，不依赖 runner。
 
 ### 10.4 当前 Jenkins 流水线对接（povison prod 标准 pipeline）
@@ -616,16 +628,17 @@ change_ticket_links
 |---|---|---|
 | 发布方式 | `Deploy` 阶段调用 `deploy.JavaNewDeploy/W...` → `helm upgrade --install ... --history-max=5`，**全量滚动更新** | 只能 `rollout_mode=full`；`gray_scale`/`observe_secs` 不消费，灰度功能保留 |
 | 健康检查 | `K8s Deployment Rollout Check` 只检查最新 ReplicaSet `readyReplicas >= minReadyReplicas`（默认 1，最长 300s） | 仅能作为成功/失败判据，不是 SLO 观测，不支持分阶段灰度 |
-| 回滚 | 流水线**无回滚步骤**；helm history 保留 5 版可人工回滚 | 平台不代执行回滚；失败上报 `failed`；人工重新选旧 TAG 发版（可关联 incident 工单/新建变更），不上报 `rolled_back` |
+| 回滚 | 流水线**无回滚步骤**；应用版本回滚通过重新发布旧 TAG 实现（TAG 即版本） | 平台不代执行回滚；失败上报 `failed`；人工新建变更单选择旧 TAG 走同一 Jenkins 流水线与门禁，通常不上报 `rolled_back`；SQL 变更回滚不走本 CI/CD（见 `docs/sql-change-design.md`），配置变更回滚由 Nacos/KMS 负责 |
 | 验证能力 | `Build` 为 mvn compile/package 且 `-Dmaven.test.skip=true`，无静态分析/单测/集成测试/安全扫描 | 当前 pipeline 无法产出四阶段验证回调（见 §18 待确认项） |
 | 触发粒度 | `action=build` 仅构建镜像；`action=online` 仅 helm 更新；`action=all` 构建+部署 | 仅 `action ∈ {all, online}` 需要走变更门禁与执行回调；`build` 不需要 |
 
 **接入点约定（建议在 Jenkinsfile / shared library 中增加）**：
 
+0. **上报文件差异（可选，供确认页展示）**：`Deploy` 前（或建单后）执行 `git diff --name-status --numstat <previous_tag>..<TAG>`，通过 `POST /api/v1/ci/changes/{change_id}/files`（`X-CI-Token`）上报，前端“同步文件变更”按钮可直接取回。
 1. **Deploy 前 Gate 校验**（`action ∈ {all, online}`）：取出/传入本次变更单 `CHANGE_ID`（建议作为 Jenkins 参数，由提单人在 BingOps 建单并完成审批；当前阶段禁止在 Jenkins 存用户 JWT，Jenkins 只持 `X-CI-Token` 调用回调/查询）；确认变更已 `approved`（非 `approved` 直接 `error` 中止，不进入 Deploy）。
 2. **Deploy 开始登记执行**：`POST /api/v1/ci/changes/{change_id}/executions`，`provider="jenkins"`、`rollout_mode="full"`、`external_ref="${JOB_NAME}#${BUILD_NUMBER}"`（建议带 `app`/`env` 保证唯一）、`external_url="${BUILD_URL}"`、`metadata={app, env, namespace, helm, tag:TAG, action, build_number, operator:BUILD_USER}`；返回 `execution.id`。
 3. **成功后上报**：`K8s Deployment Rollout Check` 通过后调用 `POST .../executions/{id}/events` → `{"status":"succeeded", "summary":"rollout check passed", "report_url":"${BUILD_URL}console"}`。
-4. **失败上报**：`Deploy` 或 `Rollout Check` 抛异常时（`try/catch` 或 `post { failure { ... } }`，`action ∈ {all, online}`）调用 `POST .../executions/{id}/events` → `{"status":"failed", "summary":"<阶段+错误摘要>", "report_url":"${BUILD_URL}console"}`；若计划在流水线加 `helm rollback`，再按 `rolled_back` 上报。
+4. **失败上报**：`Deploy` 或 `Rollout Check` 抛异常时（`try/catch` 或 `post { failure { ... } }`，`action ∈ {all, online}`）调用 `POST .../executions/{id}/events` → `{"status":"failed", "summary":"<阶段+错误摘要>", "report_url":"${BUILD_URL}console"}`；需要回滚时人工新建变更单，选择上一个稳定 TAG 再走同一流水线（`action=online` 或 `all`），若未来流水线内加 `helm rollback` 再按 `rolled_back` 上报。
 5. **不需要灰度中间态**：`full` 模式不调用 `observing`，也无需中途 `running` 上报（登记时已是 `executing`）。`graying`/`observing` 回调保留给未来灰度能力，当前不会使用。
 
 参考改动形态（伪代码，接入时按 shared library 封装）：
@@ -697,9 +710,12 @@ stage("K8s Deployment Rollout Check"){
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| POST | `/api/v1/changes` | `change:create` | 创建变更：输入标题/描述/声明级别/fix_kind/文件清单/影响应用与资源/回滚方案/code_ref；执行自动分级、初始化阶段与影响对象、进入 verifying；返回详情 |
+| POST | `/api/v1/changes` | `change:create` | 轻量创建变更：输入主应用/旧版本（可空自动读 CMDB 当前版本）/新版本/标题等；自动写影响对象与 CMDB 依赖建议，进入 `pending_confirmation`；返回详情 |
+| GET | `/api/v1/changes/app-current-version` | `change:create` | 读取应用当前部署版本（CMDB k8s_workload.fields.images 解析 tag；支持 env 标签过滤） |
 | GET | `/api/v1/changes` | `change:list` | 分页列表；过滤 status/determined_type/risk_level/business_app_id/creator_id/时间窗/keyword |
 | GET | `/api/v1/changes/{change_id}` | `change:list` | 详情：基础信息、分级快照、影响对象（含 suggested）、文件、验证阶段、最新门禁决策、审批、事件时间线、execution 记录与上报事件、AI 分析 |
+| POST | `/api/v1/changes/{change_id}/diff/sync` | `change:update` | 同步文件变更：调用外部 Git Diff 服务拉取文件差异，或返回 CI 已上报结果 |
+| POST | `/api/v1/changes/{change_id}/confirm` | `change:update` | 确认影响范围/文件变更：重新自动分级，按配置进入验证或直接门禁裁决 |
 | POST | `/api/v1/changes/{change_id}/cancel` | `change:cancel` | 取消（允许状态见 §5） |
 | POST | `/api/v1/changes/{change_id}/recheck` | `change:operate` | 重新执行门禁裁决（frozen/pending_gate/queued 场景），写 `recheck` 决策 |
 | POST | `/api/v1/changes/gate/preview` | `change:create` | 无状态门禁预检（输入应用/级别/风险/文件摘要，返回决策但不落库），供 CI gate 查询；实现时注意注册在 `/{change_id}` 之前 |
@@ -716,6 +732,7 @@ stage("K8s Deployment Rollout Check"){
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
+| POST | `/api/v1/ci/changes/{change_id}/files` | `X-CI-Token` | CI 上报文件差异（`base_ref/head_ref/files[]`），自动覆盖写入 `change_files` |
 | POST | `/api/v1/ci/changes/{change_id}/stages/{stage}` | `X-CI-Token` | CI 上报验证阶段结果，见 §10.2 |
 | POST | `/api/v1/ci/changes/{change_id}/executions` | `X-CI-Token` | 外部 CI/CD 登记发布执行（`rollout_mode=full`：approved → executing；`gray`：→ graying；幂等） |
 | POST | `/api/v1/ci/changes/{change_id}/executions/{execution_id}/events` | `X-CI-Token` | 外部 CI/CD 上报终态/进度（`executing`/`graying`/`observing`/`succeeded`/`failed`/`rolled_back`/`cancelled`；终态不可改写） |
@@ -775,7 +792,7 @@ stage("K8s Deployment Rollout Check"){
 - SQL 数据库变更已拆为独立同级模块 `sql_change`，完整设计见 `docs/sql-change-design.md`；**不并入 change 模块**（否决 `change_kind='database'`：SQL 预检、binlog 反解、在线 DDL 策略、SQL hash 锁定是数据库专属逻辑，塞入通用变更单会导致职责膨胀与双状态机）；
 - 边界：change 模块负责通用发布治理（CI 验证/自动分级/错误预算/门禁/外部执行回调），`sql_change` 负责数据库变更专属生命周期（校验/审批/预检/执行/回滚产物）；两者共享封禁窗口、飞书通知、OSS 与 RBAC 内核，执行通道各自独立（SQL 模块按其设计文档走自身执行链路，与 change 模块无关）；
 - 协作：一期不建强耦合 FK；如一次发布包含 SQL 变更，可按单号引用（后续按需增加 `change_sql_links` 关联表）；同一变更禁止双审批；
-- 旧 ticket 侧 SQL 字段（v39）的迁移、回填与清理方案统一由 `docs/sql-change-design.md §12` 承接（v42 建 SQL 模块表，隔离在本模块之外）。
+- 旧 ticket 侧 SQL 字段（v39）的迁移、回填与清理方案统一由 `docs/sql-change-design.md §12` 承接（v43 建 SQL 模块表，隔离在本模块之外）。
 
 ### 13.4 与 jobs / runner 解耦（外部 CI/CD 执行通道）
 
@@ -803,6 +820,9 @@ stage("K8s Deployment Rollout Check"){
 ```text
 change_ci_callback_token            # CI 回调 Token（空=拒绝回调，fail-closed）
 change_agent_token                  # AI 分析回写 Token（空=拒绝回写，fail-closed）
+change_verification_enabled         # 确认后是否走 CI 四阶段验证，默认 false（当前 Jenkins 无可四阶段回调）
+change_git_diff_service_url         # 外部 Git Diff 服务地址；空=仅用 CI 上报文件差异
+change_git_diff_service_token       # 外部 Git Diff 服务 Bearer Token
 change_notify_enabled               # 飞书通知总闸，默认 false
 change_notify_web_base_url          # 前端变更详情页基址
 
@@ -872,7 +892,7 @@ change_mock_budget_json             # Mock 预算/故障/连续失败配置（�
 7. **影响对象测试**：repo_url→app、显式目标、拓扑展开深度/环境、AI suggested 不进入门禁、确认/拒绝状态机。
 8. **CI 回调与执行回调测试**：必需阶段策略（Emergency 跳过 integration_test）、失败终态、幂等、Token fail-closed；外部执行登记幂等/同变更单活跃执行冲突、灰度与观察状态推进、终态不可改写、外部执行记录不依赖 job_executions。
 9. **API/集成测试**：PostgreSQL 事务回滚测试（对齐平台模型与迁移）、统一响应信封、权限拒绝、门禁降级 fail-open。
-10. **迁移**：`v41_change_module.sql` 幂等、单事务；更新 `sql/schema.sql` 与 `scripts/init_data.py` 权限种子；CI 执行 `pytest`、`ruff`、`mypy`。
+10. **迁移**：`v41_change_module.sql` / `v42_change_intake.sql` 幂等、单事务；更新 `sql/schema.sql` 与 `scripts/init_data.py` 权限种子；CI 执行 `pytest`、`ruff`、`mypy`。
 
 ---
 
@@ -883,6 +903,7 @@ change_mock_budget_json             # Mock 预算/故障/连续失败配置（�
 | Phase 1a | 迁移 v41 + models/schemas/repos + 纯逻辑（grading/budget/gate/state machine）+ 单测 | 先规则与测试，不依赖前端 |
 | Phase 1b | 变更单创建/查询/取消 API、CI 回调、验证阶段、`impact_resolver` 基础（显式目标 + repo_url 映射）、事件时间线、权限种子 | 门禁 MVP 入口打通 |
 | Phase 1c | 审批服务、门禁重算、冻结/解冻特批、配额队列任务、SLO/预算接口、Mock Provider、飞书通知、外部 CI/CD 执行回调（全量登记/终态；灰度模式保留）、freeze 服务归属迁移、兼容旧 freeze 路由 | 门禁与外部 CI/CD 执行回调闭环，不依赖 runner |
+| Phase 1e（已实现） | 轻量提交（主应用/新旧版本）+ `collecting → pending_confirmation → confirm` 中间态；CMDB 当前版本查询；diff/sync + CI files 上报；CMDB 依赖建议；Agent 读 MCP 工具与新增依赖建议回写；迁移 v42 | 开发友好接单与变更分析 Agent 数据底座 |
 | Phase 1d | 前端变更管理页面（列表/新建/详情/审批/SLO/封禁日历）、OpenAPI 文档、旧 change 工单兼容展示 | 可日常使用 |
 | Phase 2 | 外部 CI/CD 深化：（若部署架构后续支持灰度）启用 `rollout_mode=gray` 与 `observing`、SLO 检查回执/基线噪音源；流水线超时兜底对账；当前 Jenkins 保持 `full` 模式 | 依赖部署架构支持灰度，功能已保留 |
 | Phase 3 | 真实 `BudgetProvider`（Prometheus/VM）、`IncidentProvider`（alerts/夜莺）接入、AI 场景 5（风险预检 + 影响对象建议 + 回写接口 + 评测）、SQL 变更模块协同（独立模块见 `docs/sql-change-design.md`，本模块按需关联单号，不承载 SQL 单）、自监控指标 | AI 与真实源接入 |
@@ -896,7 +917,7 @@ change_mock_budget_json             # Mock 预算/故障/连续失败配置（�
 | 旧 SQL 变更工单双轨期 | 由 SQL 变更模块独立承接迁移（`docs/sql-change-design.md §12`）：S1 起停新单、活跃旧单窗口内走完、终态单脚本回填；本模块不承载 SQL 单，不存在与 change 的双审批；`change_context` 兼容窗口内按需聚合新旧数据 |
 | 指标时序数据源缺失（见 `docs/monitoring-design.md`） | Phase 1 用 Mock Provider 与人工审批降级，不阻塞门禁上线 |
 | 外部 CI/CD 未接回调导致变更长时间停在 executing/graying/observing | 约定回调契约与超时补偿：流水线超时后上报 failed/rolled_back；后台对账/人工可识别长时间无进展的 execution；平台不代执行回滚 |
-| 当前 Jenkins/helm 只能全量发布，无灰度、无自动回滚；Build 跳过测试且无静态/安全扫描 | 执行按 `rollout_mode=full`，`gray_scale`/`observe_secs` 保留不强制消费；回滚走人工重选旧 TAG 发版；验证阶段门控与灰度能力待 pipeline/部署架构补齐后启用（§10.4） |
+| 当前 Jenkins/helm 只能全量发布，无灰度、无自动回滚；Build 跳过测试且无静态/安全扫描 | 执行按 `rollout_mode=full`，`gray_scale`/`observe_secs` 保留不强制消费；应用版本回滚=新建变更单重发旧 TAG 走同一 Jenkins 流水线；SQL 回滚不走 CI/CD（`sql_change` 独立模块），配置变更回滚由 Nacos/KMS 负责；验证门控默认关闭（`BINGOPS_CHANGE_VERIFICATION_ENABLED=false`，确认后直接门禁），待 pipeline 补齐验证回调后开启；灰度能力待部署架构补齐后启用（§10.4） |
 | AI 建议误报/漏报、代码泄露 | 只作 suggested 需人工确认；脱敏、结构化校验、模型/prompt 版本审计、评估指标达标后再考虑自动确认高置信建议 |
 | 多副本后台任务重复执行 | 行锁 + advisory lock + 唯一约束；任务幂等 |
 | `change_freezes` 服务迁移影响现有工单/job 门控 | 保留表与旧路由/权限，先包装委托再切换内部引用，补回归测试 |

@@ -19,6 +19,16 @@ class ImpactCandidate(BaseModel):
     evidence: dict = Field(default_factory=dict)
 
 
+class NewDependencySuggestion(BaseModel):
+    """AI 建议的新增应用依赖（仅建议，不直接写 CMDB）。"""
+
+    from_app: str = Field(min_length=1, max_length=128)
+    to_app: str = Field(min_length=1, max_length=128)
+    kind: str = Field(default="unknown", max_length=32, description="http/rpc/mq/db/unknown")
+    evidence: dict = Field(default_factory=dict)
+    confidence: Literal["high", "medium", "low"] | None = None
+
+
 class AgentAnalysisCreate(BaseModel):
     """外部 Agent 回写分析结果请求。"""
 
@@ -31,6 +41,10 @@ class AgentAnalysisCreate(BaseModel):
     impact_candidates: list[ImpactCandidate] = Field(
         default_factory=list,
         description="候选影响对象；也可放在 result.impact_candidates 中",
+    )
+    new_dependencies: list[NewDependencySuggestion] = Field(
+        default_factory=list,
+        description="新增依赖建议；写入 result.new_dependencies（不直接写 CMDB）",
     )
 
 

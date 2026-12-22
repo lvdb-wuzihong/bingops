@@ -15,7 +15,11 @@ from bingops.services.change.state import (
 @pytest.mark.parametrize(
     ("current", "target"),
     [
+        ("created", "collecting"),
         ("created", "verifying"),
+        ("collecting", "pending_confirmation"),
+        ("pending_confirmation", "verifying"),
+        ("pending_confirmation", "pending_gate"),
         ("verifying", "pending_gate"),
         ("pending_gate", "approved"),
         ("pending_gate", "pending_approval"),
@@ -49,6 +53,8 @@ def test_legal_transitions(current: str, target: str) -> None:
     ("current", "target"),
     [
         ("created", "approved"),
+        ("pending_confirmation", "approved"),
+        ("collecting", "verifying"),
         ("verifying", "approved"),
         ("pending_approval", "graying"),
         ("approved", "pending_approval"),
@@ -75,6 +81,7 @@ def test_terminal_statuses() -> None:
         assert is_terminal(status)
     for status in (
         "approved", "pending_approval", "frozen", "queued",
+        "collecting", "pending_confirmation",
         "executing", "graying", "observing",
     ):
         assert not is_terminal(status)

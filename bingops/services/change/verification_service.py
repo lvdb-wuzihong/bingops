@@ -182,7 +182,7 @@ async def handle_ci_stage(
             "Change verification passed and gate evaluated",
             extra={"change_id": change_id, "final_status": change.status},
         )
-        await _notify_gate_result(session, change)
+        await notify_gate_result(session, change)
         return change
 
     await session.commit()
@@ -193,8 +193,8 @@ async def handle_ci_stage(
     return change
 
 
-async def _notify_gate_result(session: AsyncSession, change: ChangeRequest) -> None:
-    """验证通过后按门禁结果通知创建人。"""
+async def notify_gate_result(session: AsyncSession, change: ChangeRequest) -> None:
+    """验证/确认通过后按门禁结果通知创建人。"""
     if change.status == "pending_approval":
         title, template = "变更待人工审批", "orange"
     elif change.status == "frozen":

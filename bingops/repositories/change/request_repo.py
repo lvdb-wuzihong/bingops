@@ -127,6 +127,16 @@ class ChangeFileRepo:
         await self._session.flush()
         return file
 
+    async def delete_by_change(self, change_id: int) -> int:
+        """删除变更单下所有文件明细（用于 diff 重新同步替换）。"""
+        from sqlalchemy import delete
+
+        result = await self._session.execute(
+            delete(ChangeFile).where(ChangeFile.change_id == change_id)
+        )
+        await self._session.flush()
+        return result.rowcount or 0
+
     async def list_by_change(self, change_id: int) -> list[ChangeFile]:
         result = await self._session.execute(
             select(ChangeFile)

@@ -44,3 +44,20 @@ class ExecutionEventReport(BaseModel):
     summary: str | None = Field(default=None, max_length=4000)
     report_url: str | None = Field(default=None, max_length=2048)
     metadata: dict = Field(default_factory=dict)
+
+
+class DiffFileItem(BaseModel):
+    """变更文件明细项（可由 CI 上报；file_kind 缺省由路径自动推断）。"""
+
+    file_path: str = Field(min_length=1, max_length=1024)
+    file_kind: Literal["config", "code", "schema", "other"] | None = None
+    additions: int = Field(default=0, ge=0)
+    deletions: int = Field(default=0, ge=0)
+
+
+class CiDiffReportRequest(BaseModel):
+    """CI 上报文件差异（Jenkins git diff --numstat 结果）。"""
+
+    base_ref: str | None = Field(default=None, max_length=128)
+    head_ref: str | None = Field(default=None, max_length=128)
+    files: list[DiffFileItem] = Field(min_length=1, max_length=2000)

@@ -44,11 +44,17 @@ async def submit_agent_analysis(
             session, cand.target_type, cand.target_id,
         )
 
+    result_data = dict(payload.result)
+    if payload.new_dependencies:
+        result_data["new_dependencies"] = [
+            item.model_dump(mode="json") for item in payload.new_dependencies
+        ]
+
     analysis = await ChangeAnalysisRepo(session).create(ChangeAnalysis(
         change_id=change_id,
         analysis_type=payload.analysis_type,
         status="succeeded",
-        result=payload.result,
+        result=result_data,
         model_name=payload.model_name,
         prompt_version=payload.prompt_version,
     ))
@@ -81,6 +87,7 @@ async def submit_agent_analysis(
             "analysis_id": analysis.id,
             "analysis_type": payload.analysis_type,
             "candidate_count": created,
+            "new_dependency_count": len(payload.new_dependencies),
         },
     )
     await session.commit()

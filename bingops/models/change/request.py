@@ -43,7 +43,11 @@ class ChangeRequest(BaseMixin, Base):
         BigInteger, ForeignKey("users.id"), nullable=False,
     )
     rollback_cmd: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 主应用（新建轻量录入时指定；影响对象解析 / 当前版本读取的起点）
+    primary_business_app_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # 目标版本（新 TAG）与基线版本（旧 TAG，创建时可从 CMDB 当前版本自动带出）
     code_ref: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    previous_code_ref: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     external_url: Mapped[str] = mapped_column(String(512), nullable=False, default="")
     repo_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     gray_scale: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)

@@ -5,4 +5,12 @@ E 组（alerts）：监控终态后告警数据面（夜莺退役，平台为唯
 """
 
 import bingops.models  # noqa: F401  先注册完整 ORM registry（MCP 可被绕过 main.py 直接 import）
-from bingops.mcp.tools import alerts, apps, jobs, resources, tickets, writes  # noqa: F401
+from bingops.mcp.tools import (  # noqa: F401
+    alerts,
+    apps,
+    changes,
+    jobs,
+    resources,
+    tickets,
+    writes,
+)

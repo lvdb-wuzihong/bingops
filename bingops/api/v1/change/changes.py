@@ -18,7 +18,13 @@ from bingops.schemas.change.request import (
     ImpactTargetPatch,
     impact_target_to_response,
 )
-from bingops.services.change import approval_service, request_service, slo_service
+from bingops.services.change import (
+    app_version_service,
+    approval_service,
+    diff_service,
+    request_service,
+    slo_service,
+)
 
 router = APIRouter(prefix="/api/v1/changes", tags=["change"])
 
@@ -44,6 +50,23 @@ async def list_change_budgets(
     """按业务应用查询当前错误预算状态（剩余比例/已消耗/最近故障/连续失败）。"""
     items = await slo_service.list_budgets(session, business_app_id=business_app_id)
     return success_response(data=items)
+
+
+@router.get("/app-current-version")
+async def get_app_current_version(
+    business_app_id: int = Query(..., description="业务应用 ID"),
+    env: str | None = Query(
+        default=None,
+        description="环境（如 prod），按资源 env/k8s:env 标签过滤",
+    ),
+    session: AsyncSession = Depends(get_db_session),
+    _user: User = require_permission("change:create"),
+) -> dict:
+    """读取业务应用当前部署版本（CMDB k8s_workload 镜像 tag 解析）。"""
+    data = await app_version_service.get_app_current_version(
+        session, business_app_id, env,
+    )
+    return success_response(data=data)
 
 
 @router.post("/gate/preview")
@@ -109,6 +132,28 @@ async def cancel_change(
     """取消变更（允许状态见状态机；创建人或管理权限）。"""
     data = await request_service.cancel_change(session, change_id, user)
     return success_response(data=data, message="Change cancelled")
+
+
+@router.post("/{change_id}/confirm")
+async def confirm_change(
+    change_id: int,
+    session: AsyncSession = Depends(get_db_session),
+    user: User = require_permission("change:update"),
+) -> dict:
+    """确认影响范围/文件变更：重新分级并进入验证或门禁。"""
+    data = await request_service.confirm_change(session, change_id, user)
+    return success_response(data=data, message="confirmed")
+
+
+@router.post("/{change_id}/diff/sync")
+async def sync_change_diff(
+    change_id: int,
+    session: AsyncSession = Depends(get_db_session),
+    user: User = require_permission("change:update"),
+) -> dict:
+    """同步文件变更明细（Git Diff 服务拉取，或读取 CI 已上报结果）。"""
+    data = await diff_service.sync_diff_for_change(session, change_id, user.id)
+    return success_response(data=data, message="synced")
 
 
 @router.post("/{change_id}/recheck")
