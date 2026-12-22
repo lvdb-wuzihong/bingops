@@ -761,6 +761,210 @@ CREATE TABLE alert_mutes (
 );
 
 -- ============================================================================
+-- 变更管理模块（docs/change-management-design.md，v41）
+-- ============================================================================
+
+CREATE TABLE change_requests (
+    id                      BIGSERIAL PRIMARY KEY,
+    change_no               VARCHAR(32)  NOT NULL UNIQUE,
+    title                   VARCHAR(256) NOT NULL,
+    description             TEXT,
+    source                  VARCHAR(16)  NOT NULL DEFAULT 'api',
+    declared_type           VARCHAR(16)  NOT NULL DEFAULT 'normal',
+    determined_type         VARCHAR(16)  NOT NULL DEFAULT 'normal',
+    fix_kind                VARCHAR(16)  NOT NULL DEFAULT 'other',
+    emergency_justification TEXT,
+    risk_level              VARCHAR(16)  NOT NULL DEFAULT 'low',
+    creator_id              BIGINT       NOT NULL REFERENCES users(id),
+    rollback_cmd            TEXT,
+    code_ref                VARCHAR(128) NOT NULL DEFAULT '',
+    external_url            VARCHAR(512) NOT NULL DEFAULT '',
+    repo_url                VARCHAR(512),
+    gray_scale              JSONB        NOT NULL DEFAULT '[]',
+    observe_secs            INT          NOT NULL DEFAULT 0,
+    high_priority           BOOLEAN      NOT NULL DEFAULT FALSE,
+    status                  VARCHAR(32)  NOT NULL DEFAULT 'created',
+    status_reason           TEXT,
+    requires_approval       BOOLEAN      NOT NULL DEFAULT FALSE,
+    grading_snapshot        JSONB        NOT NULL DEFAULT '{}',
+    approved_at             TIMESTAMPTZ,
+    frozen_at               TIMESTAMPTZ,
+    created_at              TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at              TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_change_request_status     ON change_requests (status);
+CREATE INDEX idx_change_request_creator    ON change_requests (creator_id);
+CREATE INDEX idx_change_request_created_at ON change_requests (created_at DESC);
+CREATE INDEX idx_change_request_determined ON change_requests (determined_type);
+
+CREATE TABLE change_files (
+    id         BIGSERIAL PRIMARY KEY,
+    change_id  BIGINT      NOT NULL REFERENCES change_requests(id) ON DELETE CASCADE,
+    file_path  TEXT        NOT NULL,
+    file_kind  VARCHAR(16) NOT NULL,
+    additions  INT         NOT NULL DEFAULT 0 CHECK (additions >= 0),
+    deletions  INT         NOT NULL DEFAULT 0 CHECK (deletions >= 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_change_file_change ON change_files (change_id);
+
+CREATE TABLE change_impact_targets (
+    id           BIGSERIAL PRIMARY KEY,
+    change_id    BIGINT      NOT NULL REFERENCES change_requests(id) ON DELETE CASCADE,
+    target_type  VARCHAR(16) NOT NULL,
+    target_id    BIGINT      NOT NULL,
+    source       VARCHAR(16) NOT NULL,
+    status       VARCHAR(16) NOT NULL DEFAULT 'suggested',
+    confidence   VARCHAR(8),
+    evidence     JSONB       NOT NULL DEFAULT '{}',
+    confirmed_by BIGINT      REFERENCES users(id) ON DELETE SET NULL,
+    confirmed_at TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_change_impact_target UNIQUE (change_id, target_type, target_id)
+);
+CREATE INDEX idx_change_impact_change_status ON change_impact_targets (change_id, status);
+CREATE INDEX idx_change_impact_target        ON change_impact_targets (target_type, target_id);
+
+CREATE TABLE verification_stages (
+    id          BIGSERIAL PRIMARY KEY,
+    change_id   BIGINT      NOT NULL REFERENCES change_requests(id) ON DELETE CASCADE,
+    stage       VARCHAR(32) NOT NULL,
+    status      VARCHAR(16) NOT NULL DEFAULT 'pending',
+    required    BOOLEAN     NOT NULL DEFAULT TRUE,
+    report_url  TEXT,
+    summary     TEXT,
+    started_at  TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_verification_stage UNIQUE (change_id, stage)
+);
+CREATE INDEX idx_verification_stage_change ON verification_stages (change_id);
+
+CREATE TABLE change_gate_decisions (
+    id               BIGSERIAL PRIMARY KEY,
+    change_id        BIGINT      NOT NULL REFERENCES change_requests(id) ON DELETE CASCADE,
+    decision_type    VARCHAR(32) NOT NULL,
+    approved         BOOLEAN     NOT NULL,
+    reason           TEXT,
+    gray_scale       JSONB       NOT NULL DEFAULT '[]',
+    observe_secs     INT         NOT NULL DEFAULT 0,
+    require_approval BOOLEAN     NOT NULL DEFAULT FALSE,
+    budget_snapshot  JSONB       NOT NULL DEFAULT '{}',
+    rules_triggered  JSONB       NOT NULL DEFAULT '[]',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_change_gate_change_time ON change_gate_decisions (change_id, created_at DESC);
+
+CREATE TABLE change_approvals (
+    id                  BIGSERIAL PRIMARY KEY,
+    change_id           BIGINT      NOT NULL REFERENCES change_requests(id) ON DELETE CASCADE,
+    approval_type       VARCHAR(32) NOT NULL,
+    required_permission VARCHAR(64) NOT NULL,
+    status              VARCHAR(16) NOT NULL DEFAULT 'pending',
+    requested_by        BIGINT      REFERENCES users(id) ON DELETE SET NULL,
+    decided_by          BIGINT      REFERENCES users(id) ON DELETE SET NULL,
+    comment             TEXT,
+    decided_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX uq_change_approval_pending ON change_approvals (change_id, approval_type) WHERE status = 'pending';
+CREATE INDEX idx_change_approval_status ON change_approvals (status, approval_type);
+CREATE INDEX idx_change_approval_change ON change_approvals (change_id);
+
+CREATE TABLE change_events (
+    id          BIGSERIAL PRIMARY KEY,
+    change_id   BIGINT      NOT NULL REFERENCES change_requests(id) ON DELETE CASCADE,
+    actor_type  VARCHAR(16) NOT NULL,
+    actor_id    BIGINT      REFERENCES users(id) ON DELETE SET NULL,
+    action      VARCHAR(64) NOT NULL,
+    from_status VARCHAR(32),
+    to_status   VARCHAR(32),
+    payload     JSONB       NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_change_event_change_time ON change_events (change_id, created_at);
+
+CREATE TABLE slo_configs (
+    id              BIGSERIAL PRIMARY KEY,
+    business_app_id BIGINT       NOT NULL REFERENCES cmdb_business_apps(id) ON DELETE CASCADE,
+    target          NUMERIC(6,5) NOT NULL CHECK (target > 0 AND target < 1),
+    window_type     VARCHAR(32)  NOT NULL DEFAULT 'calendar_month',
+    measurement     VARCHAR(32)  NOT NULL DEFAULT 'downtime_minutes',
+    query_config    JSONB        NOT NULL DEFAULT '{}',
+    enabled         BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX uq_slo_config_enabled_app ON slo_configs (business_app_id) WHERE enabled = TRUE;
+
+CREATE TABLE quota_usages (
+    id          BIGSERIAL PRIMARY KEY,
+    quota_key   VARCHAR(64) NOT NULL,
+    usage_date  DATE        NOT NULL,
+    change_id   BIGINT      NOT NULL REFERENCES change_requests(id) ON DELETE CASCADE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_quota_usage UNIQUE (quota_key, usage_date, change_id)
+);
+CREATE INDEX idx_quota_usage_key_date ON quota_usages (quota_key, usage_date);
+
+CREATE TABLE change_analyses (
+    id             BIGSERIAL PRIMARY KEY,
+    change_id      BIGINT      NOT NULL REFERENCES change_requests(id) ON DELETE CASCADE,
+    analysis_type  VARCHAR(32) NOT NULL,
+    status         VARCHAR(16) NOT NULL DEFAULT 'pending',
+    result         JSONB       NOT NULL DEFAULT '{}',
+    model_name     VARCHAR(128),
+    prompt_version VARCHAR(128),
+    error_message  TEXT,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_change_analysis_change_time ON change_analyses (change_id, created_at DESC);
+
+CREATE TABLE change_ticket_links (
+    id            BIGSERIAL PRIMARY KEY,
+    change_id     BIGINT      NOT NULL REFERENCES change_requests(id) ON DELETE CASCADE,
+    ticket_id     BIGINT      NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    relation_type VARCHAR(32) NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_change_ticket_link UNIQUE (change_id, ticket_id, relation_type)
+);
+
+CREATE TABLE change_executions (
+    id           BIGSERIAL PRIMARY KEY,
+    change_id    BIGINT      NOT NULL REFERENCES change_requests(id) ON DELETE CASCADE,
+    provider     VARCHAR(32) NOT NULL,
+    rollout_mode VARCHAR(16) NOT NULL DEFAULT 'full',
+    external_ref VARCHAR(256) NOT NULL,
+    external_url VARCHAR(512),
+    status       VARCHAR(16) NOT NULL DEFAULT 'running',
+    gray_percent INT,
+    summary      TEXT,
+    metadata     JSONB       NOT NULL DEFAULT '{}',
+    started_at   TIMESTAMPTZ,
+    finished_at  TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_change_execution_change       ON change_executions (change_id);
+CREATE INDEX idx_change_execution_external_ref ON change_executions (external_ref);
+
+CREATE TABLE change_execution_events (
+    id           BIGSERIAL PRIMARY KEY,
+    execution_id BIGINT      NOT NULL REFERENCES change_executions(id) ON DELETE CASCADE,
+    status       VARCHAR(16) NOT NULL,
+    gray_percent INT,
+    summary      TEXT,
+    report_url   VARCHAR(512),
+    payload      JSONB       NOT NULL DEFAULT '{}',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_change_execution_event_exec ON change_execution_events (execution_id, created_at);
+
+-- ============================================================================
 -- 触发器：自动维护 updated_at
 -- ============================================================================
 
@@ -788,7 +992,9 @@ BEGIN
             'change_freezes',
             'ticket_catalog', 'ticket_groups', 'oncall_schedules',
             'monitoring_sources', 'alert_events', 'alert_rules', 'alert_mutes',
-            'notify_channels'
+            'notify_channels',
+            'change_requests', 'change_impact_targets', 'verification_stages',
+            'change_approvals', 'slo_configs', 'change_analyses', 'change_executions'
         ])
     LOOP
         EXECUTE format(
@@ -946,7 +1152,21 @@ INSERT INTO permissions (code, name) VALUES
 ('alert_mute:create', '创建告警屏蔽规则'),
 ('alert_mute:update', '更新告警屏蔽规则'),
 ('alert_mute:delete', '删除告警屏蔽规则'),
-('alert:claim',       '认领告警事件与标注处置结论')
+('alert:claim',       '认领告警事件与标注处置结论'),
+('change:list',          '查看变更列表/详情/时间线/审批记录'),
+('change:create',        '创建变更/门禁预检'),
+('change:update',        '维护变更影响对象/申请解冻/插队'),
+('change:cancel',        '取消变更'),
+('change:approve',       '高风险变更审批'),
+('change:unfreeze',      '变更解冻特批审批'),
+('change:priority_jump', '高优先级插队审批'),
+('change:retro',         '紧急变更事后补录审批'),
+('change:operate',       '重新裁决/灰度推进/手动操作'),
+('change:manage',        '变更管理操作（强制取消/关联执行等）'),
+('change_slo:list',      '查看变更 SLO 配置'),
+('change_slo:create',    '创建变更 SLO 配置'),
+('change_slo:update',    '更新变更 SLO 配置'),
+('change_slo:delete',    '删除变更 SLO 配置')
 ON CONFLICT (code) DO NOTHING;
 
 -- admin 角色分配所有权限（须在全部权限插入后执行）
@@ -963,6 +1183,7 @@ FROM roles r, permissions p
 WHERE r.code = 'operator'
   AND p.code NOT LIKE 'user:%'
   AND p.code NOT LIKE 'role:%'
+  AND p.code NOT IN ('change:unfreeze', 'change:manage')
 ON CONFLICT DO NOTHING;
 
 -- viewer 角色分配所有 list + get 权限（含创建工单：提交工单是自助行为，不属于资源修改）

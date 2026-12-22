@@ -31,6 +31,14 @@ from bingops.api.v1 import (
     tickets,
     users,
 )
+from bingops.api.v1.change import (
+    agent_analyses,
+    change_approvals,
+    change_freezes,
+    change_slos,
+    changes,
+    ci_callbacks,
+)
 from bingops.api.v1.cmdb import apps as cmdb_apps
 from bingops.api.v1.cmdb import business_domains as cmdb_business_domains
 from bingops.api.v1.cmdb import changes as cmdb_changes
@@ -52,6 +60,7 @@ from bingops.core.exceptions import (
 )
 from bingops.core.logging import setup_logging
 from bingops.services import alert_service
+from bingops.tasks.change.quota_release import quota_release_loop
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +104,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         alert_service.alert_stale_sweep_loop(async_session_factory)
     )
 
+    # 变更解冻配额放行（60s 周期，幂等、advisory lock 防多副本超发）
+    change_quota_task = asyncio.create_task(
+        quota_release_loop(async_session_factory)
+    )
+
     # MCP streamable-http session manager 生命周期
     if settings.mcp_enabled:
         from bingops.mcp.server import mcp_lifespan
@@ -105,6 +119,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     # 关闭时停止告警 stale 扫描
     alert_sweep_task.cancel()
+    # 关闭时停止变更配额放行任务
+    change_quota_task.cancel()
 
     # 关闭时停止 Kafka 消费者
     if settings.kafka_enabled:
@@ -194,6 +210,12 @@ app.include_router(alerts.source_router)
 app.include_router(alerts.channel_router)
 app.include_router(feishu_events.router)
 app.include_router(sd.router)
+app.include_router(changes.router)
+app.include_router(change_approvals.router)
+app.include_router(change_slos.router)
+app.include_router(change_freezes.router)
+app.include_router(ci_callbacks.router)
+app.include_router(agent_analyses.router)
 
 # MCP 数据面（AI agent 工具，设计见 docs/ai-agent-mcp-design.md）
 if settings.mcp_enabled:

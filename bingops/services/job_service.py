@@ -40,10 +40,10 @@ from bingops.schemas.jobs import (
     RunbookUpdate,
 )
 from bingops.services import (
-    change_freeze_service,
     credential_service,
     gateway_service,
 )
+from bingops.services.change import freeze_service as change_freeze
 from bingops.services.credential_service import vault_ref_of
 from bingops.tasks.jobs import dispatcher
 
@@ -509,7 +509,7 @@ async def create_execution(
     # P3 封禁窗口门控：命中全局/模型范围封禁即拒绝（含工单自动下发路径）。
     # v27 无目标任务已核：scope 为空的全局封禁对空 model_codes 照样命中，不会绕过
     model_codes = {t.model_code for t in targets if t.model_code}
-    freezes = await change_freeze_service.find_active_freezes_for_models(session, model_codes)
+    freezes = await change_freeze.find_active_freezes_for_models(session, model_codes)
     if freezes:
         names = ", ".join(f.name for f in freezes)
         raise ConflictError("JobExecution", f"change freeze active: {names}")

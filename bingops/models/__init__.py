@@ -7,6 +7,7 @@
 from bingops.models import (
     alert,  # noqa: F401
     base,  # noqa: F401
+    change,  # noqa: F401
     cmdb,  # noqa: F401
     credential,  # noqa: F401
     job_gateway,  # noqa: F401

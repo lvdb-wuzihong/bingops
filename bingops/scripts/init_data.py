@@ -91,6 +91,20 @@ PERMISSIONS: list[tuple[str, str]] = [
     ("change_freeze:list", "查看变更封禁窗口"),
     ("change_freeze:create", "创建变更封禁窗口"),
     ("change_freeze:delete", "删除变更封禁窗口"),
+    ("change:list", "查看变更列表/详情/时间线/审批记录"),
+    ("change:create", "创建变更/门禁预检"),
+    ("change:update", "维护变更影响对象/申请解冻/插队"),
+    ("change:cancel", "取消变更"),
+    ("change:approve", "高风险变更审批"),
+    ("change:unfreeze", "变更解冻特批审批"),
+    ("change:priority_jump", "高优先级插队审批"),
+    ("change:retro", "紧急变更事后补录审批"),
+    ("change:operate", "重新裁决/灰度推进/手动操作"),
+    ("change:manage", "变更管理操作（强制取消/关联执行等）"),
+    ("change_slo:list", "查看变更 SLO 配置"),
+    ("change_slo:create", "创建变更 SLO 配置"),
+    ("change_slo:update", "更新变更 SLO 配置"),
+    ("change_slo:delete", "删除变更 SLO 配置"),
     ("ticket_catalog:list", "查看服务目录"),
     ("ticket_catalog:create", "创建服务目录项"),
     ("ticket_catalog:update", "更新服务目录项"),
@@ -185,7 +199,12 @@ async def init_data() -> None:
 
             for code, filter_fn in [
                 ("admin", lambda _: True),
-                ("operator", lambda c: not c.startswith("user:") and not c.startswith("role:")),
+                (
+                    "operator",
+                    lambda c: not c.startswith("user:")
+                    and not c.startswith("role:")
+                    and c not in ("change:unfreeze", "change:manage"),
+                ),
                 ("viewer", lambda c: c.endswith(":list") or c.endswith(":get")
                  or c == "ticket:create"),
                 ("auditor", lambda c: c.endswith(":list") or c.endswith(":get")
