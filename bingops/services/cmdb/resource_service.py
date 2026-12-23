@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bingops.core.exceptions import ConflictError, NotFoundError, ValidationError
 from bingops.models.cmdb.resource import CmdbResource
+from bingops.models.cmdb.tag import CmdbResourceTag
 from bingops.repositories.cmdb.favorite_repo import CmdbFavoriteRepo
 from bingops.repositories.cmdb.model_repo import CmdbModelRepo
 from bingops.repositories.cmdb.resource_repo import CmdbResourceRepo
@@ -24,13 +26,34 @@ async def search_resource_options(
     status: str | None = None,
     limit: int = 20,
 ) -> list[dict]:
-    """选择器轻量搜索（工单关联资源等下拉场景）。
+    """选择器轻量搜索（工单/变更关联资源等下拉场景）。
 
-    返回仅含渲染所需字段的字典列表：id/name/model_code/provider/region/status。
+    返回仅含渲染所需字段的字典列表：id/name/model_code/provider/region/status/provider_id/labels。
+    labels 来自 cmdb_resource_tags（k8s:app / k8s:env 归一为 app / env 键）。
     """
     rows = await CmdbResourceRepo(session).search_options(
         keyword=keyword, model_id=model_id, status=status, limit=limit,
     )
+    resource_ids = [r.id for r, _code in rows]
+    labels_map: dict[int, dict[str, str]] = {}
+    if resource_ids:
+        tag_rows = await session.execute(
+            select(
+                CmdbResourceTag.resource_id,
+                CmdbResourceTag.tag_key,
+                CmdbResourceTag.tag_value,
+            )
+            .where(CmdbResourceTag.resource_id.in_(resource_ids))
+            .order_by(CmdbResourceTag.id.asc())
+        )
+        for resource_id, tag_key, tag_value in tag_rows.all():
+            labels = labels_map.setdefault(resource_id, {})
+            normalized_key = (
+                tag_key.removeprefix("k8s:")
+                if tag_key in ("k8s:app", "k8s:env")
+                else tag_key
+            )
+            labels.setdefault(normalized_key, tag_value)
     return [
         {
             "id": r.id,
@@ -40,7 +63,7 @@ async def search_resource_options(
             "region": r.region,
             "status": r.status,
             "provider_id": r.provider_id,
-            "labels": r.labels or {},
+            "labels": labels_map.get(r.id, {}),
         }
         for r, code in rows
     ]
@@ -207,9 +230,7 @@ async def remove_favorite(session: AsyncSession, user_id: int, resource_id: int)
 
 
 async def list_favorites(session: AsyncSession, user_id: int) -> list[dict]:
-    """我的收藏列表（按收藏时间倒序，join 资源与模型 code）。"""
-    from bingops.models.cmdb.model import CmdbModel
-
+    """我的收藏列表（按收藏时间倒序，关联模型 code）。"""
     favs = await CmdbFavoriteRepo(session).list_by_user(user_id)
     if not favs:
         return []
