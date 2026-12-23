@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from bingops.schemas.change.request import ChangeCreate
-from bingops.services.change.app_version_service import extract_image_tag, parse_image
+from bingops.services.change.app_version_service import (
+    choose_current_version,
+    extract_image_tag,
+    infer_workload_env,
+    parse_image,
+)
 from bingops.services.change.diff_service import infer_file_kind
 
 
@@ -36,6 +41,33 @@ def test_infer_file_kind() -> None:
     assert infer_file_kind("src/main/resources/application-prod.yml") == "config"
     assert infer_file_kind("src/main/java/App.java") == "code"
     assert infer_file_kind("README.md") == "other"
+
+
+def test_infer_workload_env() -> None:
+    assert infer_workload_env("tms-api-test", "testing", set()) == ("test", "namespace")
+    assert infer_workload_env("tms-api-prod", "production", set()) == ("prod", "namespace")
+    assert infer_workload_env("app", "default", {"prod"}) == ("prod", "tag")
+    assert infer_workload_env("app", "default", set()) == (None, None)
+
+
+def test_choose_current_version_ambiguous_envs() -> None:
+    workloads = [
+        {"tag": "test", "env": "test"},
+        {"tag": "master", "env": "prod"},
+    ]
+    tag, resolved, reason = choose_current_version(workloads)
+    assert tag is None
+    assert resolved is False
+    assert reason == "multiple_environments"
+
+
+def test_choose_current_version_single_env_or_tag() -> None:
+    assert choose_current_version([{"tag": "v1.0.0", "env": "prod"}]) == (
+        "v1.0.0", True, "resolved",
+    )
+    assert choose_current_version([{"tag": None, "env": "prod"}]) == (
+        None, False, "no_image_tag",
+    )
 
 
 def test_change_create_lightweight_defaults() -> None:

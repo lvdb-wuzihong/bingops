@@ -18,6 +18,53 @@ from bingops.models.cmdb.tag import CmdbResourceTag
 logger = logging.getLogger(f"bingops.{__name__}")
 
 ENV_TAG_KEYS = ("env", "k8s:env")
+_ENV_ALIASES = {
+    "prod": "prod", "production": "prod", "prd": "prod",
+    "test": "test", "testing": "test", "qa": "test", "uat": "test",
+    "staging": "staging", "stage": "staging",
+    "dev": "dev", "development": "dev",
+}
+
+
+def normalize_env(value: str | None) -> str | None:
+    """归一化环境值（production→prod / testing→test 等）；无法识别时返回原小写值。"""
+    raw = (value or "").strip().lower()
+    if not raw:
+        return None
+    return _ENV_ALIASES.get(raw, raw)
+
+
+def infer_workload_env(
+    name: str, namespace: str, env_tags: set[str] | None = None,
+) -> tuple[str | None, str | None]:
+    """推断工作负载所属环境：env 标签 > namespace > 工作负载名称。"""
+    for tag in sorted(env_tags or set()):
+        normalized = normalize_env(tag)
+        if normalized:
+            return normalized, "tag"
+    for source, text in (("namespace", namespace), ("name", name)):
+        normalized = normalize_env(text)
+        if normalized and normalized in _ENV_ALIASES.values():
+            return normalized, source
+        for token in text.replace("_", "-").replace(".", "-").split("-"):
+            mapped = normalize_env(token)
+            if mapped in _ENV_ALIASES.values():
+                return mapped, source
+    return None, None
+
+
+def choose_current_version(workloads: list[dict]) -> tuple[str | None, bool, str]:
+    """从工作量列表选择当前版本；多环境/多版本无法区分时不猜值。"""
+    tags = [w["tag"] for w in workloads if w.get("tag")]
+    unique_tags = list(dict.fromkeys(tags))
+    if len(unique_tags) == 1:
+        return unique_tags[0], True, "resolved"
+    if not unique_tags:
+        return None, False, "no_image_tag"
+    envs = {w.get("env") for w in workloads if w.get("env")}
+    if len(envs) > 1:
+        return None, False, "multiple_environments"
+    return None, False, "multiple_versions"
 
 
 @dataclass(frozen=True)
@@ -111,15 +158,28 @@ async def get_app_current_version(
     )
     resources = list(rows.scalars().all())
 
+    env_info: dict[int, tuple[str | None, str | None]] = {}
+    env_map = await _load_env_tags(session, [r.id for r in resources]) if resources else {}
+    for resource in resources:
+        fields = resource.fields or {}
+        env_info[resource.id] = infer_workload_env(
+            resource.name,
+            str(fields.get("namespace") or ""),
+            env_map.get(resource.id),
+        )
+
     env_filter_applied = False
     if env and resources:
-        env_map = await _load_env_tags(session, [r.id for r in resources])
-        matched = [r for r in resources if env in env_map.get(r.id, set())]
+        query_env = normalize_env(env) or env.strip().lower()
+        matched = [
+            r for r in resources
+            if env_info.get(r.id, (None, None))[0] == query_env
+        ]
         if matched:
             resources = matched
             env_filter_applied = True
-        elif all(not env_map.get(r.id) for r in resources):
-            # 资源尚未打 env 标签：按未过滤兜底，避免环境过滤导致永远查不到
+        elif all(env_info.get(r.id, (None, None))[0] is None for r in resources):
+            # 资源无任何环境线索（无标签/namespace/名称无法推断）：保持未过滤兜底
             env_filter_applied = False
         else:
             resources = []
@@ -131,17 +191,24 @@ async def get_app_current_version(
         raw_images = fields.get("images") or []
         images = [str(i) for i in raw_images if isinstance(i, str) and i.strip()]
         tag, tags = _pick_tag(images, app.app_code, resource.name)
+        workload_env, env_source = env_info.get(resource.id, (None, None))
         workloads.append({
             "resource_id": resource.id,
             "name": resource.name,
             "namespace": fields.get("namespace") or fields.get("_namespace") or "",
+            "env": workload_env,
+            "env_source": env_source,
             "images": images,
             "tag": tag,
             "tags": tags,
             "synced_at": resource.synced_at.isoformat() if resource.synced_at else None,
         })
 
-    current_version = next((w["tag"] for w in workloads if w["tag"]), None)
+    current_version, resolved, resolution_reason = choose_current_version(workloads)
+    environment_versions: dict[str, str] = {}
+    for workload in workloads:
+        if workload["env"] and workload["tag"]:
+            environment_versions.setdefault(workload["env"], workload["tag"])
     observed_times = [
         r.synced_at for r in resources if r.synced_at is not None
     ]
@@ -153,7 +220,9 @@ async def get_app_current_version(
         "env": env,
         "env_filter_applied": env_filter_applied,
         "current_version": current_version,
-        "resolved": current_version is not None,
+        "resolved": resolved,
+        "resolution_reason": resolution_reason,
+        "environment_versions": environment_versions,
         "source": "cmdb_k8s_workload",
         "observed_at": latest_synced_at,
         "workloads": workloads,
